@@ -94,6 +94,7 @@ class Encoder {
     volatile bool mContinueEncoding = true;
     bool mInited = false;
     I420 mI420;
+    I420 mI420Temp;
 };
 
 }  // namespace webcam

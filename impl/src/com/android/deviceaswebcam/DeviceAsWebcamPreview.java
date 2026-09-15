@@ -170,7 +170,10 @@ public class DeviceAsWebcamPreview extends FragmentActivity {
                                             TAG,
                                             "onSurfaceTextureAvailable " + width + " x " + height);
                                 }
-                                mWebcamControllerReady.block();
+                                if (!mWebcamControllerReady.block(3000)) {
+                                    Log.w(TAG, "WebcamController not ready within timeout");
+                                    return;
+                                }
 
                                 if (!mTextureViewSetup) {
                                     setupTextureViewLayout();
@@ -747,7 +750,10 @@ public class DeviceAsWebcamPreview extends FragmentActivity {
         // a camera and start preview from here (otherwise, we wait until the surface is ready in
         // the SurfaceTextureListener).
         if (mTextureView.isAvailable()) {
-            mWebcamControllerReady.block();
+            if (!mWebcamControllerReady.block(3000)) {
+                Log.w(TAG, "WebcamController not ready within timeout in onStart");
+                return;
+            }
             if (!mTextureViewSetup) {
                 setupTextureViewLayout();
                 mTextureViewSetup = true;

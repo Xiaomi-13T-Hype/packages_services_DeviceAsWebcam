@@ -1,1 +1,9 @@
-[]
+[
+    "/dev/video0",
+    "/dev/video1",
+    "/dev/video2",
+    "/dev/video32",
+    "/dev/video33",
+    "/dev/video34",
+    "/dev/video35"
+]

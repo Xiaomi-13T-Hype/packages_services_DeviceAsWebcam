@@ -17,6 +17,7 @@
 //#define LOG_NDEBUG 0
 
 #include "Buffer.h"
+#include <chrono>
 #include <inttypes.h>
 #include <log/log.h>
 
@@ -40,6 +41,10 @@ BufferManager::BufferManager(BufferCreatorAndDestroyer* crD) : mCrD(crD) {
 }
 
 BufferManager::~BufferManager() {
+    {
+        std::lock_guard<std::mutex> l(mBufferLock);
+        mProducerBufferFilled.notify_all();
+    }
     std::vector<std::shared_ptr<Buffer>> producerBuffers;
     for (auto& buf : mProducerBufferItems) {
         producerBuffers.push_back(buf.buffer);
@@ -100,16 +105,19 @@ bool BufferManager::filledProducerBufferAvailableLocked(uint32_t* index) {
     return found;
 }
 
-Buffer* BufferManager::getFilledBufferAndSwap() {
+Buffer* BufferManager::getFilledBufferAndSwap(uint32_t timeoutMs) {
     // Consumer call
     // Wait for a producer buffer item state to be FILLED
     // and swap consumer and producer buffer
     std::unique_lock<std::mutex> l(mBufferLock);
     uint32_t index = 0;
     while (!filledProducerBufferAvailableLocked(&index)) {
-        // TODO(b/267794640): Add a timeout to recover in case of a deadlock.
-        // Wait till the producer side has filled the buffer.
-        mProducerBufferFilled.wait(l);
+        // Wait till the producer side has filled the buffer, with a configurable timeout
+        // to avoid deadlocking the UVC epoll listener thread.
+        if (mProducerBufferFilled.wait_for(l, std::chrono::milliseconds(timeoutMs)) ==
+            std::cv_status::timeout) {
+            return nullptr;
+        }
     }
     // Mark it free so that the producer can start filling it.
     mConsumerBufferItem.state = BufferState::FREE;

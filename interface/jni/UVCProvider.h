@@ -119,7 +119,7 @@ class UVCProvider : public std::enable_shared_from_this<UVCProvider> {
       public:
         explicit UVCDevice(std::weak_ptr<UVCProvider> parent,
                            const std::unordered_set<std::string>& ignoredNodes);
-        ~UVCDevice() override = default;
+        ~UVCDevice() override;
         void closeUVCFd();
         [[nodiscard]] bool isInited() const;
         int getUVCFd() { return mUVCFd.get(); }
@@ -138,6 +138,7 @@ class UVCProvider : public std::enable_shared_from_this<UVCProvider> {
         void processStreamOnEvent();
         void processStreamOffEvent();
         void processStreamEvent();
+        bool isStreaming() const { return mIsStreaming.load(); }
         Status encodeImage(AHardwareBuffer* buffer, long timestamp, int rotation);
 
         // BufferCreatorAndDestroyer overrides
@@ -167,6 +168,12 @@ class UVCProvider : public std::enable_shared_from_this<UVCProvider> {
         struct uvc_streaming_control mProbe {};
         struct uvc_streaming_control mCommit {};
         uint8_t mCurrentControlState = UVC_VS_CONTROL_UNDEFINED;
+        uint8_t mCurrentControlUnit = 0;
+        uint8_t mCurrentControlCS = 0;
+        uint8_t mPowerLineFrequency = 2; // 60 Hz default
+        uint8_t mAutoWhiteBalance = 1;   // Auto default
+        uint16_t mWhiteBalanceTemperature = 4600; // 4600 K default
+        uint8_t mAutoExposureMode = 2;   // Auto mode default
         std::weak_ptr<UVCProvider> mParent;
         std::shared_ptr<UVCProperties> mUVCProperties;
         std::shared_ptr<BufferManager> mBufferManager;
@@ -180,6 +187,7 @@ class UVCProvider : public std::enable_shared_from_this<UVCProvider> {
         struct v4l2_format mV4l2Format {};
         uint32_t mFps = 0;
         bool mInited = false;
+        std::atomic<bool> mIsStreaming{false};
     };
 
     void stopAndWaitForUVCListenerThread();

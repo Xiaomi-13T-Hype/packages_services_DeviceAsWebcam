@@ -52,19 +52,24 @@ public abstract class DeviceAsWebcamReceiver extends BroadcastReceiver {
             Log.i(TAG, "UVC support isn't enabled. Returning early.");
             return;
         }
-        if (UsbManager.ACTION_USB_STATE.equals(action) && uvcSelected) {
-            String[] ignoredNodes = IgnoredV4L2Nodes.getIgnoredNodes(context);
-            if (!DeviceAsWebcamFgService.shouldStartServiceNative(ignoredNodes)) {
-                if (VERBOSE) {
-                    Log.v(TAG, "Shouldn't start service so returning");
+        if (UsbManager.ACTION_USB_STATE.equals(action)) {
+            if (uvcSelected) {
+                String[] ignoredNodes = IgnoredV4L2Nodes.getIgnoredNodes(context);
+                boolean shouldStart = DeviceAsWebcamFgService.shouldStartServiceNative(ignoredNodes);
+                Log.i(TAG, "ACTION_USB_STATE uvcSelected=true, shouldStartService=" + shouldStart);
+                if (!shouldStart) {
+                    Log.w(TAG, "shouldStartServiceNative returned false, not starting service");
+                    return;
                 }
-                return;
-            }
-            Class<? extends DeviceAsWebcamFgService> klass = getForegroundServiceClass();
-            Intent fgIntent = new Intent(context, klass);
-            context.startForegroundService(fgIntent);
-            if (VERBOSE) {
-                Log.v(TAG, "started foreground service");
+                Class<? extends DeviceAsWebcamFgService> klass = getForegroundServiceClass();
+                Intent fgIntent = new Intent(context, klass);
+                context.startForegroundService(fgIntent);
+                Log.i(TAG, "started foreground service: " + klass.getName());
+            } else {
+                Class<? extends DeviceAsWebcamFgService> klass = getForegroundServiceClass();
+                Intent stopIntent = new Intent(context, klass);
+                context.stopService(stopIntent);
+                Log.i(TAG, "stopped foreground service: " + klass.getName());
             }
         }
     }

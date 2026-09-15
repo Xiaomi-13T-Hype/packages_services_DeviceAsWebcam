@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#define LOG_TAG "UVCProvider"
 //#define LOG_NDEBUG 0
 
 #include <jni.h>
@@ -28,9 +29,15 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <DeviceAsWebcamNative.h>
 #include <SdkFrameProvider.h>
+
+// UVC 1.5 streaming control size (48 bytes) vs UVC 1.1 (34 bytes).
+// Linux hosts with UVC 1.5 drivers expect 48-byte probe/commit responses.
+#define UVC_STREAMING_CONTROL_SIZE_V15 48
+
 #include <UVCProvider.h>
 #include <Utils.h>
 #include <android-base/properties.h>
@@ -117,7 +124,7 @@ Events EpollW::waitForEvents() {
 
 Status UVCProvider::UVCDevice::openV4L2DeviceAndSubscribe(const std::string& videoNode) {
     struct v4l2_capability cap {};
-    int fd = open(videoNode.c_str(), O_RDWR);
+    int fd = open(videoNode.c_str(), O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         ALOGE("%s Couldn't open V4L2 device %s err: %d fd %d, err str %s", __FUNCTION__,
               videoNode.c_str(), errno, fd, strerror(errno));
@@ -192,11 +199,20 @@ static bool isVideoOutputDevice(const char* dev) {
         return false;
     }
 
-    if (capability.device_caps & V4L2_CAP_VIDEO_OUTPUT) {
-        ALOGI("%s device %s supports VIDEO_OUTPUT", __FUNCTION__, dev);
+    uint32_t caps = capability.capabilities;
+    if (caps & V4L2_CAP_DEVICE_CAPS) {
+        caps = capability.device_caps;
+    }
+
+    if ((caps & V4L2_CAP_VIDEO_OUTPUT) &&
+        (strncmp((const char*)capability.driver, "g_uvc", 5) == 0 ||
+         strstr((const char*)capability.driver, "uvc") != nullptr)) {
+        ALOGI("%s device %s is a UVC gadget VIDEO_OUTPUT device (driver: %s)",
+              __FUNCTION__, dev, (const char*)capability.driver);
         return true;
     }
-    ALOGV("%s device %s does not support VIDEO_OUTPUT", __FUNCTION__, dev);
+    ALOGV("%s device %s does not match UVC VIDEO_OUTPUT (caps: 0x%x, driver: %s)",
+          __FUNCTION__, dev, caps, (const char*)capability.driver);
     return false;
 }
 
@@ -281,7 +297,7 @@ std::vector<ConfigFormat> UVCProvider::UVCDevice::getFormats() {
         formatDesc.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
         int ret = ioctl(mUVCFd.get(), VIDIOC_ENUM_FMT, &formatDesc);
         if (ret != 0) {
-            return retVal;
+            break;
         }
         if (formatDesc.index != index) {
             ALOGE("%s V4L2 api returned different index %u from expected %u", __FUNCTION__,
@@ -294,6 +310,61 @@ std::vector<ConfigFormat> UVCProvider::UVCDevice::getFormats() {
         getFormatFrames(&configFormat);
         retVal.emplace_back(configFormat);
     }
+
+    if (retVal.empty()) {
+        ALOGI("%s: Kernel VIDIOC_ENUM_FMT not supported or returned empty, using fallback formats",
+              __FUNCTION__);
+        // Fallback matching ConfigFS setup
+        // Format 1: Uncompressed (YUYV)
+        ConfigFormat yuyvFormat{};
+        yuyvFormat.formatIndex = 1;
+        yuyvFormat.fcc = V4L2_PIX_FMT_YUYV;
+
+        ConfigFrame yuyv360{};
+        yuyv360.index = 1;
+        yuyv360.width = 640;
+        yuyv360.height = 360;
+        yuyv360.intervals = {166666, 333333, 666666, 1000000, 5000000};
+        yuyvFormat.frames.push_back(yuyv360);
+
+        ConfigFrame yuyv720{};
+        yuyv720.index = 2;
+        yuyv720.width = 1280;
+        yuyv720.height = 720;
+        yuyv720.intervals = {166666, 333333, 666666, 1000000, 5000000};
+        yuyvFormat.frames.push_back(yuyv720);
+
+        retVal.push_back(yuyvFormat);
+
+        // Format 2: MJPEG
+        ConfigFormat mjpegFormat{};
+        mjpegFormat.formatIndex = 2;
+        mjpegFormat.fcc = V4L2_PIX_FMT_MJPEG;
+
+        ConfigFrame mjpeg360{};
+        mjpeg360.index = 1;
+        mjpeg360.width = 640;
+        mjpeg360.height = 360;
+        mjpeg360.intervals = {166666, 333333, 666666, 1000000, 5000000};
+        mjpegFormat.frames.push_back(mjpeg360);
+
+        ConfigFrame mjpeg720{};
+        mjpeg720.index = 2;
+        mjpeg720.width = 1280;
+        mjpeg720.height = 720;
+        mjpeg720.intervals = {166666, 333333, 666666, 1000000, 5000000};
+        mjpegFormat.frames.push_back(mjpeg720);
+
+        ConfigFrame mjpeg1080{};
+        mjpeg1080.index = 3;
+        mjpeg1080.width = 1920;
+        mjpeg1080.height = 1080;
+        mjpeg1080.intervals = {166666, 333333, 666666, 1000000, 5000000};
+        mjpegFormat.frames.push_back(mjpeg1080);
+
+        retVal.push_back(mjpegFormat);
+    }
+    return retVal;
 }
 
 std::shared_ptr<UVCProperties> UVCProvider::UVCDevice::parseUvcProperties() {
@@ -326,6 +397,7 @@ UVCProvider::UVCDevice::UVCDevice(std::weak_ptr<UVCProvider> parent,
         return;
     }
     setStreamingControl(&mCommit, &defaultFormatTriplet);
+    setStreamingControl(&mProbe, &defaultFormatTriplet);
     mInited = true;
 }
 
@@ -336,7 +408,7 @@ void UVCProvider::UVCDevice::closeUVCFd() {
         struct v4l2_event_subscription subscription {};
         subscription.type = V4L2_EVENT_ALL;
 
-        if (ioctl(mUVCFd.get(), VIDIOC_UNSUBSCRIBE_EVENT, subscription) < 0) {
+        if (ioctl(mUVCFd.get(), VIDIOC_UNSUBSCRIBE_EVENT, &subscription) < 0) {
             ALOGE("%s Couldn't unsubscribe from V4L2 events error %s", __FUNCTION__,
                   strerror(errno));
         }
@@ -344,24 +416,39 @@ void UVCProvider::UVCDevice::closeUVCFd() {
     mUVCFd.reset();
 }
 
+UVCProvider::UVCDevice::~UVCDevice() {
+    closeUVCFd();
+}
+
 std::string UVCProvider::getVideoNode(const std::unordered_set<std::string>& ignoredNodes) {
     std::string devNode;
-    ALOGV("%s start scanning for existing V4L2 OUTPUT devices", __FUNCTION__);
-    glob_t globRes;
-    glob(kDeviceGlobPattern, /*flags*/ 0, /*error_callback*/ nullptr, &globRes);
-    for (unsigned int i = 0; i < globRes.gl_pathc; ++i) {
-        auto& node = globRes.gl_pathv[i];
-        ALOGV("%s file: %s", __FUNCTION__, node);
+    ALOGI("%s start scanning for existing V4L2 OUTPUT devices", __FUNCTION__);
 
-        // Skip if the node should be ignored
-        if (ignoredNodes.find(node) != ignoredNodes.end()) { continue; }
+    // When USB mode switches to UVC, ueventd creates /dev/video* asynchronously.
+    // Retry for up to 3000ms (30 iterations * 100ms) to allow ueventd to create the node.
+    for (int retry = 0; retry < 30; ++retry) {
+        glob_t globRes;
+        glob(kDeviceGlobPattern, /*flags*/ 0, /*error_callback*/ nullptr, &globRes);
+        for (unsigned int i = 0; i < globRes.gl_pathc; ++i) {
+            auto& node = globRes.gl_pathv[i];
 
-        if (isVideoOutputDevice(node)) {
-            devNode = globRes.gl_pathv[i];
-            break;
+            // Skip if the node should be ignored
+            if (ignoredNodes.find(node) != ignoredNodes.end()) { continue; }
+
+            if (isVideoOutputDevice(node)) {
+                devNode = globRes.gl_pathv[i];
+                ALOGI("%s found matching UVC video node: %s (attempt %d)", __FUNCTION__, devNode.c_str(), retry);
+                break;
+            }
         }
+        globfree(&globRes);
+        if (!devNode.empty()) {
+            return devNode;
+        }
+        usleep(100000); // 100ms
     }
-    globfree(&globRes);
+
+    ALOGE("%s failed to find any UVC VIDEO_OUTPUT device after retries", __FUNCTION__);
     return devNode;
 }
 
@@ -371,9 +458,208 @@ bool UVCProvider::UVCDevice::isInited() const {
 
 void UVCProvider::UVCDevice::processSetupControlEvent(const struct usb_ctrlrequest* control,
                                                       struct uvc_request_data* resp) {
-    // TODO(b/267794640): Support control requests
-    resp->data[0] = 0x3;
-    resp->length = control->wLength;
+    uint8_t entityId = control->wIndex >> 8;
+    uint8_t cs = control->wValue >> 8;
+    uint8_t req = control->bRequest;
+
+    ALOGI("%s: Control request bRequest=0x%02x entityId=%u cs=0x%02x wLength=%u",
+          __FUNCTION__, req, entityId, cs, control->wLength);
+
+    memset(resp->data, 0, sizeof(resp->data));
+
+    // Entity 0: VideoControl Interface (e.g. Request Error Code Control)
+    if (entityId == 0) {
+        if (cs == 0x02 /* UVC_VC_REQUEST_ERROR_CODE_CONTROL */) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x01; // GET supported
+                    resp->length = 1;
+                    return;
+                case UVC_GET_CUR:
+                case UVC_GET_DEF:
+                    resp->data[0] = 0x00; // No error
+                    resp->length = 1;
+                    return;
+                default:
+                    break;
+            }
+        }
+    } else if (entityId == 1) { // Entity 1: Camera Terminal (Input Terminal)
+        if (cs == UVC_CT_AE_MODE_CONTROL) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x03; // GET and SET supported
+                    resp->length = 1;
+                    return;
+                case UVC_GET_DEF:
+                    resp->data[0] = 0x02; // Auto mode default
+                    resp->length = 1;
+                    return;
+                case UVC_GET_CUR:
+                    resp->data[0] = mAutoExposureMode;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MIN:
+                    resp->data[0] = 0x01; // Manual mode
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MAX:
+                    resp->data[0] = 0x02; // Auto mode
+                    resp->length = 1;
+                    return;
+                case UVC_GET_RES:
+                    resp->data[0] = 0x01;
+                    resp->length = 1;
+                    return;
+                case UVC_SET_CUR:
+                    mCurrentControlUnit = entityId;
+                    mCurrentControlCS = cs;
+                    resp->length = control->wLength > 0 ? control->wLength : 1;
+                    return;
+                default:
+                    break;
+            }
+        }
+    } else if (entityId == 2) { // Entity 2: Processing Unit
+        if (cs == UVC_PU_POWER_LINE_FREQUENCY_CONTROL) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x03; // GET and SET supported
+                    resp->length = 1;
+                    return;
+                case UVC_GET_DEF:
+                    resp->data[0] = 0x02; // 60 Hz default
+                    resp->length = 1;
+                    return;
+                case UVC_GET_CUR:
+                    resp->data[0] = mPowerLineFrequency;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MIN:
+                    resp->data[0] = 0x00; // Disabled
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MAX:
+                    resp->data[0] = 0x02; // 60 Hz (or Auto)
+                    resp->length = 1;
+                    return;
+                case UVC_GET_RES:
+                    resp->data[0] = 0x01;
+                    resp->length = 1;
+                    return;
+                case UVC_SET_CUR:
+                    mCurrentControlUnit = entityId;
+                    mCurrentControlCS = cs;
+                    resp->length = control->wLength > 0 ? control->wLength : 1;
+                    return;
+                default:
+                    break;
+            }
+        } else if (cs == UVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x03; // GET and SET supported
+                    resp->length = 1;
+                    return;
+                case UVC_GET_DEF:
+                    resp->data[0] = 0x01; // Auto default
+                    resp->length = 1;
+                    return;
+                case UVC_GET_CUR:
+                    resp->data[0] = mAutoWhiteBalance;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MIN:
+                    resp->data[0] = 0x00;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_MAX:
+                    resp->data[0] = 0x01;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_RES:
+                    resp->data[0] = 0x01;
+                    resp->length = 1;
+                    return;
+                case UVC_SET_CUR:
+                    mCurrentControlUnit = entityId;
+                    mCurrentControlCS = cs;
+                    resp->length = control->wLength > 0 ? control->wLength : 1;
+                    return;
+                default:
+                    break;
+            }
+        } else if (cs == 0x0a /* UVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL */) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x03; // GET and SET supported
+                    resp->length = 1;
+                    return;
+                case UVC_GET_DEF:
+                case UVC_GET_CUR: {
+                    uint16_t val = mWhiteBalanceTemperature;
+                    resp->data[0] = val & 0xFF;
+                    resp->data[1] = (val >> 8) & 0xFF;
+                    resp->length = 2;
+                    return;
+                }
+                case UVC_GET_MIN:
+                    resp->data[0] = 0xF0; // 2800 K (0x0AF0)
+                    resp->data[1] = 0x0A;
+                    resp->length = 2;
+                    return;
+                case UVC_GET_MAX:
+                    resp->data[0] = 0x64; // 6500 K (0x1964)
+                    resp->data[1] = 0x19;
+                    resp->length = 2;
+                    return;
+                case UVC_GET_RES:
+                    resp->data[0] = 0x0A; // 10 K (0x000A)
+                    resp->data[1] = 0x00;
+                    resp->length = 2;
+                    return;
+                case UVC_SET_CUR:
+                    mCurrentControlUnit = entityId;
+                    mCurrentControlCS = cs;
+                    resp->length = control->wLength > 0 ? control->wLength : 2;
+                    return;
+                default:
+                    break;
+            }
+        } else if (cs == UVC_PU_DIGITAL_MULTIPLIER_CONTROL) {
+            switch (req) {
+                case UVC_GET_INFO:
+                    resp->data[0] = 0x03;
+                    resp->length = 1;
+                    return;
+                case UVC_GET_DEF:
+                case UVC_GET_CUR:
+                case UVC_GET_MIN:
+                case UVC_GET_MAX:
+                    resp->data[0] = 0x00;
+                    resp->data[1] = 0x00;
+                    resp->length = 2;
+                    return;
+                case UVC_GET_RES:
+                    resp->data[0] = 0x01;
+                    resp->data[1] = 0x00;
+                    resp->length = 2;
+                    return;
+                case UVC_SET_CUR:
+                    mCurrentControlUnit = entityId;
+                    mCurrentControlCS = cs;
+                    resp->length = control->wLength > 0 ? control->wLength : 2;
+                    return;
+                default:
+                    break;
+            }
+        }
+    }
+
+    // Unhandled controls: stall EP0 so host knows they are unsupported
+    ALOGW("%s: Unsupported Control request entityId=%u cs=0x%02x req=0x%02x - stalling ep0",
+          __FUNCTION__, entityId, cs, req);
+    resp->length = -EL2HLT;
 }
 
 void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlrequest* request,
@@ -382,12 +668,16 @@ void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlreq
     uint8_t controlSelect = request->wValue >> 8;
     if (controlSelect != UVC_VS_PROBE_CONTROL && controlSelect != UVC_VS_COMMIT_CONTROL) {
         ALOGE("%s: control select %u is invalid", __FUNCTION__, controlSelect);
+        memset(response->data, 0, sizeof(response->data));
+        response->length = -EL2HLT;
         return;
     }
 
     struct uvc_streaming_control* ctrl =
             reinterpret_cast<struct uvc_streaming_control*>(response->data);
-    response->length = sizeof(struct uvc_streaming_control);
+    memset(response->data, 0, sizeof(response->data));
+    // Always use UVC 1.5 size (48 bytes) as default - hosts expect this
+    response->length = request->wLength > 0 ? request->wLength : UVC_STREAMING_CONTROL_SIZE_V15;
     FormatTriplet maxFormatTriplet(/*formatIndex*/ UINT8_MAX,
                                    /*frameSizeIndex*/ UINT8_MAX,
                                    /*frameInterval*/ UINT32_MAX);
@@ -398,29 +688,40 @@ void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlreq
         case UVC_SET_CUR:
             mCurrentControlState = controlSelect;
             // UVC 1.5 spec section 4.3.1
-            response->length = 48;
+            response->length = request->wLength > 0 ? request->wLength : 48;
             break;
         case UVC_GET_CUR:
+            // Copy the 34-byte struct, remaining bytes are already zeroed by memset above
             if (controlSelect == UVC_VS_PROBE_CONTROL) {
                 memcpy(ctrl, &mProbe, sizeof(struct uvc_streaming_control));
             } else {
                 memcpy(ctrl, &mCommit, sizeof(struct uvc_streaming_control));
             }
+            // Force response length to UVC 1.5 size (48 bytes)
+            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
+            ALOGI("%s: GET_CUR %s response length=%d fmtIdx=%u frmIdx=%u interval=%u",
+                  __FUNCTION__,
+                  controlSelect == UVC_VS_PROBE_CONTROL ? "PROBE" : "COMMIT",
+                  response->length, ctrl->bFormatIndex, ctrl->bFrameIndex,
+                  ctrl->dwFrameInterval);
             break;
         case UVC_GET_MAX:
             setStreamingControl(ctrl, &maxFormatTriplet);
+            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_MIN:
         case UVC_GET_DEF:
             setStreamingControl(ctrl, &defaultFormatTriplet);
+            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_RES:
-            memset(ctrl, 0, sizeof(struct uvc_streaming_control));
+            memset(ctrl, 0, UVC_STREAMING_CONTROL_SIZE_V15);
+            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_LEN:
-            response->data[0] = 0x00;
             // UVC 1.5 spec section 4.3.1
             response->data[0] = 0x30;
+            response->data[1] = 0x00;
             response->length = 2;
             break;
         case UVC_GET_INFO:
@@ -430,6 +731,7 @@ void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlreq
             break;
         default:
             ALOGE("%s requestType %u not supported", __FUNCTION__, requestType);
+            response->length = -EL2HLT;
             break;
     }
 }
@@ -441,6 +743,7 @@ void UVCProvider::UVCDevice::processSetupClassEvent(const struct usb_ctrlrequest
 
     if ((request->bRequestType & USB_RECIP_MASK) != USB_RECIP_INTERFACE) {
         ALOGE("Invalid bRequestType byte %u", request->bRequestType);
+        response->length = -EL2HLT;
         return;
     }
 
@@ -448,6 +751,9 @@ void UVCProvider::UVCDevice::processSetupClassEvent(const struct usb_ctrlrequest
         processSetupControlEvent(request, response);
     } else if (interface == mUVCProperties->streaming.interfaceNumber) {
         processSetupStreamingEvent(request, response);
+    } else {
+        ALOGW("%s: Unknown interface %u", __FUNCTION__, interface);
+        response->length = -EL2HLT;
     }
 }
 
@@ -463,30 +769,41 @@ void UVCProvider::UVCDevice::processSetupEvent(const struct usb_ctrlrequest* req
     switch (type & USB_TYPE_MASK) {
         case USB_TYPE_STANDARD:
             ALOGW("USB_TYPE_STANDARD request not being handled");
+            response->length = -EL2HLT;
             break;
         case USB_TYPE_CLASS:
             processSetupClassEvent(request, response);
             break;
         default:
             ALOGE("%s: Unknown request type %u", __FUNCTION__, type);
+            response->length = -EL2HLT;
+            break;
     }
 }
 
 void UVCProvider::UVCDevice::setStreamingControl(struct uvc_streaming_control* streamingControl,
                                                  const FormatTriplet* req) {
+    if (mUVCProperties == nullptr || mUVCProperties->streaming.formats.empty()) {
+        ALOGE("%s: mUVCProperties or formats is empty!", __FUNCTION__);
+        return;
+    }
     // frame and format index start from 1.
     uint8_t chosenFormatIndex = req->formatIndex > mUVCProperties->streaming.formats.size()
                                         ? mUVCProperties->streaming.formats.size()
                                         : req->formatIndex;
     if (chosenFormatIndex <= 0) {
-        return;
+        chosenFormatIndex = 1;
     }
     const ConfigFormat& chosenFormat = mUVCProperties->streaming.formats[chosenFormatIndex - 1];
+    if (chosenFormat.frames.empty()) {
+        ALOGE("%s: chosenFormat.frames is empty!", __FUNCTION__);
+        return;
+    }
     uint8_t chosenFrameIndex = req->frameSizeIndex > chosenFormat.frames.size()
                                        ? chosenFormat.frames.size()
                                        : req->frameSizeIndex;
     if (chosenFrameIndex <= 0) {
-        return;
+        chosenFrameIndex = 1;
     }
     ALOGV("%s: chosenFormatIndex %d chosenFrameIndex: %d", __FUNCTION__, chosenFormatIndex,
             chosenFrameIndex);
@@ -502,7 +819,7 @@ void UVCProvider::UVCDevice::setStreamingControl(struct uvc_streaming_control* s
             break;
         }
     }
-    if (!largerFound) {
+    if (!largerFound && !chosenFrame.intervals.empty()) {
         reqFrameInterval = chosenFrame.intervals[chosenFrame.intervals.size() - 1];
     }
     memset(streamingControl, 0, sizeof(*streamingControl));
@@ -540,8 +857,20 @@ void UVCProvider::UVCDevice::setStreamingControl(struct uvc_streaming_control* s
 }
 
 void UVCProvider::UVCDevice::commitControls() {
-    const ConfigFormat& commitFormat = mUVCProperties->streaming.formats[mCommit.bFormatIndex - 1];
-    const ConfigFrame& commitFrame = commitFormat.frames[mCommit.bFrameIndex - 1];
+    if (mUVCProperties == nullptr || mUVCProperties->streaming.formats.empty()) {
+        ALOGE("%s: formats is empty!", __FUNCTION__);
+        return;
+    }
+    uint8_t fmtIdx = mCommit.bFormatIndex > 0 && mCommit.bFormatIndex <= mUVCProperties->streaming.formats.size()
+                             ? mCommit.bFormatIndex - 1 : 0;
+    const ConfigFormat& commitFormat = mUVCProperties->streaming.formats[fmtIdx];
+    if (commitFormat.frames.empty()) {
+        ALOGE("%s: commitFormat.frames is empty!", __FUNCTION__);
+        return;
+    }
+    uint8_t frmIdx = mCommit.bFrameIndex > 0 && mCommit.bFrameIndex <= commitFormat.frames.size()
+                             ? mCommit.bFrameIndex - 1 : 0;
+    const ConfigFrame& commitFrame = commitFormat.frames[frmIdx];
     mFps = FRAME_INTERVAL_NUM / mCommit.dwFrameInterval;
 
     memset(&mV4l2Format, 0, sizeof(mV4l2Format));
@@ -591,8 +920,31 @@ void UVCProvider::UVCDevice::commitControls() {
 }
 
 void UVCProvider::UVCDevice::processDataEvent(const struct uvc_request_data* data) {
+    if (mCurrentControlCS != 0) {
+        ALOGI("%s: Control DATA event unit=%u cs=0x%02x length=%d data[0]=%u",
+              __FUNCTION__, mCurrentControlUnit, mCurrentControlCS, data->length, data->data[0]);
+        if (mCurrentControlCS == UVC_PU_POWER_LINE_FREQUENCY_CONTROL) {
+            mPowerLineFrequency = data->data[0];
+        } else if (mCurrentControlCS == UVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL) {
+            mAutoWhiteBalance = data->data[0];
+        } else if (mCurrentControlCS == 0x0a /* UVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL */ && data->length >= 2) {
+            mWhiteBalanceTemperature = data->data[0] | (data->data[1] << 8);
+            ALOGI("%s: SET_CUR White Balance Temperature = %u K", __FUNCTION__, mWhiteBalanceTemperature);
+        } else if (mCurrentControlCS == UVC_CT_AE_MODE_CONTROL) {
+            mAutoExposureMode = data->data[0];
+        }
+        mCurrentControlCS = 0;
+        mCurrentControlUnit = 0;
+        return;
+    }
+
     const struct uvc_streaming_control* controlReq =
             reinterpret_cast<const struct uvc_streaming_control*>(&data->data);
+
+    ALOGI("%s: data->length=%d controlState=%u fmtIdx=%u frmIdx=%u interval=%u",
+          __FUNCTION__, data->length, mCurrentControlState,
+          controlReq->bFormatIndex, controlReq->bFrameIndex,
+          controlReq->dwFrameInterval);
 
     FormatTriplet triplet(controlReq->bFormatIndex, controlReq->bFrameIndex,
                           controlReq->dwFrameInterval);
@@ -600,9 +952,17 @@ void UVCProvider::UVCDevice::processDataEvent(const struct uvc_request_data* dat
     switch (mCurrentControlState) {
         case UVC_VS_PROBE_CONTROL:
             setStreamingControl(&mProbe, &triplet);
+            ALOGI("%s: PROBE set: fmtIdx=%u frmIdx=%u interval=%u maxFrame=%u maxPayload=%u",
+                  __FUNCTION__, mProbe.bFormatIndex, mProbe.bFrameIndex,
+                  mProbe.dwFrameInterval, mProbe.dwMaxVideoFrameSize,
+                  mProbe.dwMaxPayloadTransferSize);
             break;
         case UVC_VS_COMMIT_CONTROL:
             setStreamingControl(&mCommit, &triplet);
+            ALOGI("%s: COMMIT set: fmtIdx=%u frmIdx=%u interval=%u maxFrame=%u maxPayload=%u",
+                  __FUNCTION__, mCommit.bFormatIndex, mCommit.bFrameIndex,
+                  mCommit.dwFrameInterval, mCommit.dwMaxVideoFrameSize,
+                  mCommit.dwMaxPayloadTransferSize);
             commitControls();
             break;
         default:
@@ -719,6 +1079,9 @@ void UVCProvider::UVCDevice::destroyBuffers(std::shared_ptr<Buffer>& consumerBuf
 }
 
 Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBuffer) {
+    if (!mIsStreaming.load() || mBufferManager == nullptr) {
+        return Status::ERROR;
+    }
     // If first buffer, also call the STREAMON ioctl on uvc device
     ALOGV("%s: E", __FUNCTION__);
     if (firstBuffer) {
@@ -728,7 +1091,12 @@ Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBu
             return Status::ERROR;
         }
     }
-    Buffer* buffer = mBufferManager->getFilledBufferAndSwap();
+    Buffer* buffer = mBufferManager->getFilledBufferAndSwap(firstBuffer ? 3000 : 1000);
+    if (!mIsStreaming.load() || buffer == nullptr) {
+        ALOGE("%s: getFilledBufferAndSwap returned null (firstBuffer=%d, isStreaming=%d)",
+              __FUNCTION__, firstBuffer, mIsStreaming.load());
+        return Status::ERROR;
+    }
     struct v4l2_buffer v4L2Buffer = *(static_cast<V4L2Buffer*>(buffer)->getV4L2Buffer());
     ALOGV("%s: got buffer, queueing it with index %u", __FUNCTION__, v4L2Buffer.index);
 
@@ -741,17 +1109,24 @@ Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBu
 }
 
 void UVCProvider::UVCDevice::processStreamOffEvent() {
-    int type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    if (ioctl(mUVCFd.get(), VIDIOC_STREAMOFF, &type) < 0) {
-        ALOGE("%s: uvc gadget driver request to switch stream off failed %s", __FUNCTION__,
-              strerror(errno));
-        return;
+    bool wasStreaming = mIsStreaming.exchange(false);
+    if (wasStreaming) {
+        int type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+        if (ioctl(mUVCFd.get(), VIDIOC_STREAMOFF, &type) < 0) {
+            ALOGE("%s: uvc gadget driver request to switch stream off failed %s", __FUNCTION__,
+                  strerror(errno));
+        }
+        DeviceAsWebcamServiceManager::kInstance->stopStreaming();
     }
 
     mFrameProvider.reset();
     mBufferManager.reset();
     memset(&mCommit, 0, sizeof(mCommit));
     memset(&mProbe, 0, sizeof(mProbe));
+    FormatTriplet defaultFormatTriplet(/*formatIndex*/ 1, /*frameSizeIndex*/ 1,
+                                       /*frameInterval*/ 0);
+    setStreamingControl(&mCommit, &defaultFormatTriplet);
+    setStreamingControl(&mProbe, &defaultFormatTriplet);
     memset(&mV4l2Format, 0, sizeof(mV4l2Format));
     mFps = 0;
 }
@@ -769,10 +1144,12 @@ void UVCProvider::UVCDevice::processStreamOnEvent() {
     mFrameProvider->setStreamConfig();
     mFrameProvider->startStreaming();
 
+    mIsStreaming.store(true);
     // Queue first buffer to start the stream
     if (getFrameAndQueueBufferToGadgetDriver(true) != Status::OK) {
         ALOGE("%s: Queueing first buffer to gadget driver failed, stream not started",
               __FUNCTION__);
+        mIsStreaming.store(false);
         return;
     }
     auto parent = mParent.lock();
@@ -802,13 +1179,22 @@ Status UVCProvider::init() {
 }
 
 void UVCProvider::UVCDevice::processStreamEvent() {
+    if (!mIsStreaming.load() || mBufferManager == nullptr) {
+        return;
+    }
     // Dequeue producer buffer
     struct v4l2_buffer v4L2Buffer {};
     v4L2Buffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     v4L2Buffer.memory = V4L2_MEMORY_MMAP;
 
     if (ioctl(mUVCFd.get(), VIDIOC_DQBUF, &v4L2Buffer) < 0) {
+        if (errno == EAGAIN || errno == EINTR) {
+            return;
+        }
         ALOGE("%s: VIDIOC_DQBUF failed %s", __FUNCTION__, strerror(errno));
+        return;
+    }
+    if (!mIsStreaming.load() || mBufferManager == nullptr) {
         return;
     }
     // Get camera frame and queue it to gadget driver
@@ -817,55 +1203,66 @@ void UVCProvider::UVCDevice::processStreamEvent() {
     }
 }
 Status UVCProvider::UVCDevice::encodeImage(AHardwareBuffer* buffer, long timestamp, int rotation) {
-    if (mFrameProvider == nullptr) {
-        ALOGE("%s: encodeImage called but there is no frame provider active", __FUNCTION__);
+    if (!mIsStreaming.load() || mFrameProvider == nullptr) {
+        ALOGV("%s: encodeImage called but stream is not active", __FUNCTION__);
         return Status::ERROR;
     }
     return mFrameProvider->encodeImage(buffer, timestamp, rotation);
 }
 
 void UVCProvider::processUVCEvent() {
-    struct v4l2_event event {};
+    if (mUVCDevice == nullptr) {
+        return;
+    }
     int deviceFd = mUVCDevice->getUVCFd();
-
-    if (ioctl(deviceFd, VIDIOC_DQEVENT, &event) < 0) {
-        ALOGE("%s Failed to dequeue V4L2 event : %s", __FUNCTION__, strerror(errno));
+    if (deviceFd < 0) {
         return;
     }
-    struct uvc_event* uvcEvent = reinterpret_cast<struct uvc_event*>(&event.u.data);
-    struct uvc_request_data uvcResponse {};
-    switch (event.type) {
-        case UVC_EVENT_CONNECT:
-            return;
-        case UVC_EVENT_DISCONNECT:
-            ALOGI("%s Disconnect event", __FUNCTION__);
-            stopService();
-            return;
-        case UVC_EVENT_SETUP:
-            ALOGV(" %s: Setup event ", __FUNCTION__);
-            mUVCDevice->processSetupEvent(&(uvcEvent->req), &uvcResponse);
-            break;
-        case UVC_EVENT_DATA:
-            ALOGV(" %s: Data event", __FUNCTION__);
-            mUVCDevice->processDataEvent(&(uvcEvent->data));
-            return;
-        case UVC_EVENT_STREAMON:
-            ALOGI("%s STREAMON event", __FUNCTION__);
-            mUVCDevice->processStreamOnEvent();
-            return;
-        case UVC_EVENT_STREAMOFF:
-            ALOGI("%s STREAMOFF event", __FUNCTION__);
-            mUVCDevice->processStreamOffEvent();
-            mEpollW.modify(mUVCDevice->getUVCFd(), EPOLLPRI);
-            return;
-        default:
-            ALOGI(" UVC Event unsupported %u", event.type);
-            break;
-    }
 
-    if (ioctl(deviceFd, UVCIOC_SEND_RESPONSE, &uvcResponse) < 0) {
-        ALOGE("%s Unable to send response to uvc gadget driver %s", __FUNCTION__, strerror(errno));
-        return;
+    struct v4l2_event event {};
+    while (ioctl(deviceFd, VIDIOC_DQEVENT, &event) == 0) {
+        struct uvc_event* uvcEvent = reinterpret_cast<struct uvc_event*>(&event.u.data);
+        struct uvc_request_data uvcResponse {};
+        switch (event.type) {
+            case UVC_EVENT_CONNECT:
+                continue;
+            case UVC_EVENT_DISCONNECT:
+                ALOGI("%s Disconnect event", __FUNCTION__);
+                stopService();
+                return;
+            case UVC_EVENT_SETUP:
+                ALOGV(" %s: Setup event ", __FUNCTION__);
+                if (mUVCDevice != nullptr) {
+                    mUVCDevice->processSetupEvent(&(uvcEvent->req), &uvcResponse);
+                }
+                break;
+            case UVC_EVENT_DATA:
+                ALOGV(" %s: Data event", __FUNCTION__);
+                if (mUVCDevice != nullptr) {
+                    mUVCDevice->processDataEvent(&(uvcEvent->data));
+                }
+                continue;
+            case UVC_EVENT_STREAMON:
+                ALOGI("%s STREAMON event", __FUNCTION__);
+                if (mUVCDevice != nullptr) {
+                    mUVCDevice->processStreamOnEvent();
+                }
+                continue;
+            case UVC_EVENT_STREAMOFF:
+                ALOGI("%s STREAMOFF event", __FUNCTION__);
+                if (mUVCDevice != nullptr) {
+                    mUVCDevice->processStreamOffEvent();
+                    mEpollW.modify(mUVCDevice->getUVCFd(), EPOLLPRI);
+                }
+                continue;
+            default:
+                ALOGI(" UVC Event unsupported %u", event.type);
+                continue;
+        }
+
+        if (ioctl(deviceFd, UVCIOC_SEND_RESPONSE, &uvcResponse) < 0) {
+            ALOGE("%s Unable to send response to uvc gadget driver %s", __FUNCTION__, strerror(errno));
+        }
     }
 }
 
@@ -887,6 +1284,9 @@ void UVCProvider::ListenToUVCFds() {
     while (mListenToUVCFds) {
         Events events = mEpollW.waitForEvents();
         for (auto event : events) {
+            if (!mListenToUVCFds || mUVCDevice == nullptr) {
+                break;
+            }
             if (mUVCDevice->getINotifyFd() == event.data.fd && (event.events & EPOLLIN)) {
                 // File system event on the V4L2 node
                 if (processINotifyEvent()) {
@@ -899,11 +1299,15 @@ void UVCProvider::ListenToUVCFds() {
                     processUVCEvent();
                 }
 
+                if (!mListenToUVCFds || mUVCDevice == nullptr) {
+                    break;
+                }
+
                 if (event.events & EPOLLOUT) {
-                    if (mUVCDevice != nullptr) {
+                    if (mUVCDevice->isStreaming()) {
                         mUVCDevice->processStreamEvent();
                     } else {
-                        ALOGW("mUVCDevice is null we've disconnected");
+                        ALOGW("mUVCDevice is null or not streaming, ignoring EPOLLOUT");
                     }
                 } else if (!(event.events & EPOLLPRI)) {
                     ALOGW("Which event fd is %d ? event %u", event.data.fd, event.events);
@@ -945,8 +1349,7 @@ bool UVCProvider::processINotifyEvent() {
 }
 
 int UVCProvider::encodeImage(AHardwareBuffer* buffer, long timestamp, int rotation) {
-    if (mUVCDevice == nullptr) {
-        ALOGE("%s: Request to encode Image without UVCDevice Running.", __FUNCTION__);
+    if (mUVCDevice == nullptr || !mUVCDevice->isStreaming()) {
         return -1;
     }
     return mUVCDevice->encodeImage(buffer, timestamp, rotation) == Status::OK ? 0 : -1;
@@ -983,15 +1386,21 @@ Status UVCProvider::startService(const std::unordered_set<std::string>& ignoredN
 }
 
 void UVCProvider::stopService() {
-    // TODO: Try removing this
-    mUVCDevice->processStreamOffEvent();
-    mEpollW.remove(mUVCDevice->getUVCFd());
-    mEpollW.remove(mUVCDevice->getINotifyFd());
+    mListenToUVCFds = false;
+    if (mUVCDevice != nullptr) {
+        mUVCDevice->processStreamOffEvent();
+        if (mUVCDevice->getUVCFd() >= 0) {
+            mEpollW.remove(mUVCDevice->getUVCFd());
+        }
+        if (mUVCDevice->getINotifyFd() >= 0) {
+            mEpollW.remove(mUVCDevice->getINotifyFd());
+        }
+        mUVCDevice->closeUVCFd();
+        mUVCDevice = nullptr;
+    }
     // Signal the service to stop.
     // UVC Provider will get destructed when the Java Service is destroyed.
     DeviceAsWebcamServiceManager::kInstance->stopService();
-    mUVCDevice = nullptr;
-    mListenToUVCFds = false;
 }
 
 }  // namespace webcam

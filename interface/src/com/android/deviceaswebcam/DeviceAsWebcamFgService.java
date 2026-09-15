@@ -101,6 +101,7 @@ public abstract class DeviceAsWebcamFgService extends Service {
             mWebcamController.registerServiceInstance(this);
 
             int res = setupServicesAndStartListening();
+            Log.i(TAG, "setupServicesAndStartListening result: " + res);
             startForegroundWithNotification();
             // If `setupServicesAndStartListening` fails, we don't want to start the foreground
             // service. However, Android expects a call to `startForegroundWithNotification` in
@@ -109,6 +110,7 @@ public abstract class DeviceAsWebcamFgService extends Service {
             // the service, and immediately call `stopSelf` which causes the service to be
             // torn down once `onStartCommand` returns.
             if (res != 0) {
+                Log.e(TAG, "setupServicesAndStartListening failed with " + res + ", stopping service");
                 stopSelf();
             }
             mServiceRunning = true;

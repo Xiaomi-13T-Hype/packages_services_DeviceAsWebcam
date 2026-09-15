@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <libyuv/convert.h>
 #include <libyuv/convert_from.h>
+#include <libyuv/planar_functions.h>
 #include <libyuv/rotate.h>
 #include <log/log.h>
 #include <queue>
@@ -44,7 +45,16 @@ Encoder::Encoder(CameraConfig& config, EncoderCallback* cb)
     mI420.uRowStride = config.width / 2;
     mI420.vRowStride = config.width / 2;
 
-    if (mI420.y == nullptr || mI420.u == nullptr || mI420.v == nullptr) {
+    mI420Temp.y = std::make_unique<uint8_t[]>(config.width * config.height);
+    mI420Temp.u = std::make_unique<uint8_t[]>(config.width * config.height / 2);
+    mI420Temp.v = std::make_unique<uint8_t[]>(config.width * config.height / 2);
+
+    mI420Temp.yRowStride = config.width;
+    mI420Temp.uRowStride = config.width / 2;
+    mI420Temp.vRowStride = config.width / 2;
+
+    if (mI420.y == nullptr || mI420.u == nullptr || mI420.v == nullptr ||
+        mI420Temp.y == nullptr || mI420Temp.u == nullptr || mI420Temp.v == nullptr) {
         ALOGE("%s Failed to allocate memory for intermediate I420 buffers", __FUNCTION__);
         return;
     }
@@ -287,25 +297,39 @@ void Encoder::encodeToMJpeg(EncodeRequest& request) {
 
 int Encoder::convertToI420(EncodeRequest& request) {
     HardwareBufferDesc& src = request.srcBuffer;
-    uint8_t* dstY = mI420.y.get();
-    uint8_t* dstU = mI420.u.get();
-    uint8_t* dstV = mI420.v.get();
+    uint8_t* tempY = mI420Temp.y.get();
+    uint8_t* tempU = mI420Temp.u.get();
+    uint8_t* tempV = mI420Temp.v.get();
     int32_t dstYRowStride = mConfig.width;
     int32_t dstURowStride = mConfig.width / 2;
     int32_t dstVRowStride = mConfig.width / 2;
     libyuv::RotationMode rotationMode = request.rotationDegrees == 180 ?
         libyuv::kRotate180 : libyuv::kRotate0;
+    int res = 0;
     if (request.srcBuffer.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM) {
         ARGBHardwareBufferDesc desc = std::get<ARGBHardwareBufferDesc>(src.bufferDesc);
-        return libyuv::ARGBToI420(desc.buf, desc.rowStride, dstY,
-                                  dstYRowStride, dstU, dstURowStride, dstV,
+        res = libyuv::ARGBToI420(desc.buf, desc.rowStride, tempY,
+                                  dstYRowStride, tempU, dstURowStride, tempV,
                                   dstVRowStride, mConfig.width, mConfig.height);
+    } else {
+        YuvHardwareBufferDesc desc = std::get<YuvHardwareBufferDesc>(src.bufferDesc);
+        res = libyuv::Android420ToI420Rotate(desc.yData, desc.yRowStride, desc.uData, desc.uRowStride,
+                                        desc.vData, desc.vRowStride, desc.uvPixelStride, tempY,
+                                        dstYRowStride, tempU, dstURowStride, tempV, dstVRowStride,
+                                        mConfig.width, mConfig.height, rotationMode);
     }
-    YuvHardwareBufferDesc desc = std::get<YuvHardwareBufferDesc>(src.bufferDesc);
-    return libyuv::Android420ToI420Rotate(desc.yData, desc.yRowStride, desc.uData, desc.uRowStride,
-                                    desc.vData, desc.vRowStride, desc.uvPixelStride, dstY,
-                                    dstYRowStride, dstU, dstURowStride, dstV, dstVRowStride,
-                                    mConfig.width, mConfig.height, rotationMode);
+    if (res != 0) {
+        return res;
+    }
+
+    // Horizontally mirror the image into mI420 to fix reversed/mirrored orientation
+    return libyuv::I420Mirror(tempY, dstYRowStride,
+                              tempU, dstURowStride,
+                              tempV, dstVRowStride,
+                              mI420.y.get(), dstYRowStride,
+                              mI420.u.get(), dstURowStride,
+                              mI420.v.get(), dstVRowStride,
+                              mConfig.width, mConfig.height);
 }
 
 void Encoder::encodeToYUYV(EncodeRequest& r) {
