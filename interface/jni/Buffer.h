@@ -143,7 +143,8 @@ class BufferConsumer {
     // Gets a filled buffer from BufferManager (waits if one is not available) and returns the
     // consumer side buffer for the BufferManager to give away to the producer to use.
     // Buffer is owned by BufferConsumer. Caller should not manage the lifetime of the object.
-    virtual Buffer* getFilledBufferAndSwap(uint32_t timeoutMs = 1000) = 0;
+    virtual Buffer* getFilledBufferAndSwap(uint32_t timeoutMs = 200) = 0;
+    virtual void stop() = 0;
     virtual ~BufferConsumer() = default;
 };
 
@@ -174,7 +175,8 @@ class BufferManager : public BufferConsumer, public BufferProducer {
     Buffer* getFreeBufferIfAvailable() override;
     Status queueFilledBuffer(Buffer* buffer) override;
     Status cancelBuffer(Buffer* buffer) override;
-    Buffer* getFilledBufferAndSwap(uint32_t timeoutMs = 1000) override;
+    Buffer* getFilledBufferAndSwap(uint32_t timeoutMs = 200) override;
+    void stop() override;
 
   private:
     enum BufferState {
@@ -196,6 +198,7 @@ class BufferManager : public BufferConsumer, public BufferProducer {
     bool changeProducerBufferStateLocked(Buffer* buffer, BufferState newState);
 
     bool mInited = false;
+    bool mStopped = false;
     BufferCreatorAndDestroyer* mCrD = nullptr;
 
     std::mutex mBufferLock;  // guards all operations relating to Buffer and BufferItems

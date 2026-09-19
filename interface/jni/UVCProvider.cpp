@@ -697,8 +697,7 @@ void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlreq
             } else {
                 memcpy(ctrl, &mCommit, sizeof(struct uvc_streaming_control));
             }
-            // Force response length to UVC 1.5 size (48 bytes)
-            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
+            response->length = request->wLength > 0 ? std::min((uint16_t)request->wLength, (uint16_t)UVC_STREAMING_CONTROL_SIZE_V15) : UVC_STREAMING_CONTROL_SIZE_V15;
             ALOGI("%s: GET_CUR %s response length=%d fmtIdx=%u frmIdx=%u interval=%u",
                   __FUNCTION__,
                   controlSelect == UVC_VS_PROBE_CONTROL ? "PROBE" : "COMMIT",
@@ -707,16 +706,16 @@ void UVCProvider::UVCDevice::processSetupStreamingEvent(const struct usb_ctrlreq
             break;
         case UVC_GET_MAX:
             setStreamingControl(ctrl, &maxFormatTriplet);
-            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
+            response->length = request->wLength > 0 ? std::min((uint16_t)request->wLength, (uint16_t)UVC_STREAMING_CONTROL_SIZE_V15) : UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_MIN:
         case UVC_GET_DEF:
             setStreamingControl(ctrl, &defaultFormatTriplet);
-            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
+            response->length = request->wLength > 0 ? std::min((uint16_t)request->wLength, (uint16_t)UVC_STREAMING_CONTROL_SIZE_V15) : UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_RES:
             memset(ctrl, 0, UVC_STREAMING_CONTROL_SIZE_V15);
-            response->length = UVC_STREAMING_CONTROL_SIZE_V15;
+            response->length = request->wLength > 0 ? std::min((uint16_t)request->wLength, (uint16_t)UVC_STREAMING_CONTROL_SIZE_V15) : UVC_STREAMING_CONTROL_SIZE_V15;
             break;
         case UVC_GET_LEN:
             // UVC 1.5 spec section 4.3.1
@@ -1082,6 +1081,17 @@ Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBu
     if (!mIsStreaming.load() || mBufferManager == nullptr) {
         return Status::ERROR;
     }
+
+    // Intercept any pending STREAMOFF / DISCONNECT before proceeding
+    struct v4l2_event pendingEvt {};
+    while (ioctl(mUVCFd.get(), VIDIOC_DQEVENT, &pendingEvt) == 0) {
+        ALOGI("%s: intercepted event %u during getFrameAndQueueBufferToGadgetDriver", __FUNCTION__, pendingEvt.type);
+        if (pendingEvt.type == UVC_EVENT_STREAMOFF || pendingEvt.type == UVC_EVENT_DISCONNECT) {
+            processStreamOffEvent();
+            return Status::ERROR;
+        }
+    }
+
     // If first buffer, also call the STREAMON ioctl on uvc device
     ALOGV("%s: E", __FUNCTION__);
     if (firstBuffer) {
@@ -1091,12 +1101,27 @@ Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBu
             return Status::ERROR;
         }
     }
-    Buffer* buffer = mBufferManager->getFilledBufferAndSwap(firstBuffer ? 3000 : 1000);
+    Buffer* buffer = mBufferManager->getFilledBufferAndSwap(firstBuffer ? 2000 : 200);
     if (!mIsStreaming.load() || buffer == nullptr) {
         ALOGE("%s: getFilledBufferAndSwap returned null (firstBuffer=%d, isStreaming=%d)",
               __FUNCTION__, firstBuffer, mIsStreaming.load());
         return Status::ERROR;
     }
+
+    // Intercept again after wait in case host stopped while waiting for camera buffer!
+    while (ioctl(mUVCFd.get(), VIDIOC_DQEVENT, &pendingEvt) == 0) {
+        ALOGI("%s: intercepted event %u after getFilledBufferAndSwap", __FUNCTION__, pendingEvt.type);
+        if (pendingEvt.type == UVC_EVENT_STREAMOFF || pendingEvt.type == UVC_EVENT_DISCONNECT) {
+            processStreamOffEvent();
+            return Status::ERROR;
+        }
+    }
+
+    if (!mIsStreaming.load()) {
+        ALOGI("%s: streaming stopped before VIDIOC_QBUF, aborting queue", __FUNCTION__);
+        return Status::ERROR;
+    }
+
     struct v4l2_buffer v4L2Buffer = *(static_cast<V4L2Buffer*>(buffer)->getV4L2Buffer());
     ALOGV("%s: got buffer, queueing it with index %u", __FUNCTION__, v4L2Buffer.index);
 
@@ -1110,6 +1135,9 @@ Status UVCProvider::UVCDevice::getFrameAndQueueBufferToGadgetDriver(bool firstBu
 
 void UVCProvider::UVCDevice::processStreamOffEvent() {
     bool wasStreaming = mIsStreaming.exchange(false);
+    if (mBufferManager != nullptr) {
+        mBufferManager->stop();
+    }
     if (wasStreaming) {
         int type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
         if (ioctl(mUVCFd.get(), VIDIOC_STREAMOFF, &type) < 0) {
@@ -1225,7 +1253,7 @@ void UVCProvider::processUVCEvent() {
         struct uvc_request_data uvcResponse {};
         switch (event.type) {
             case UVC_EVENT_CONNECT:
-                continue;
+                break;
             case UVC_EVENT_DISCONNECT:
                 ALOGI("%s Disconnect event", __FUNCTION__);
                 stopService();
@@ -1235,34 +1263,36 @@ void UVCProvider::processUVCEvent() {
                 if (mUVCDevice != nullptr) {
                     mUVCDevice->processSetupEvent(&(uvcEvent->req), &uvcResponse);
                 }
+                if (ioctl(deviceFd, UVCIOC_SEND_RESPONSE, &uvcResponse) < 0) {
+                    ALOGE("%s Unable to send response to uvc gadget driver %s", __FUNCTION__, strerror(errno));
+                }
                 break;
             case UVC_EVENT_DATA:
                 ALOGV(" %s: Data event", __FUNCTION__);
                 if (mUVCDevice != nullptr) {
                     mUVCDevice->processDataEvent(&(uvcEvent->data));
                 }
-                continue;
+                break;
             case UVC_EVENT_STREAMON:
                 ALOGI("%s STREAMON event", __FUNCTION__);
                 if (mUVCDevice != nullptr) {
                     mUVCDevice->processStreamOnEvent();
                 }
-                continue;
+                break;
             case UVC_EVENT_STREAMOFF:
                 ALOGI("%s STREAMOFF event", __FUNCTION__);
                 if (mUVCDevice != nullptr) {
                     mUVCDevice->processStreamOffEvent();
                     mEpollW.modify(mUVCDevice->getUVCFd(), EPOLLPRI);
                 }
-                continue;
+                break;
             default:
                 ALOGI(" UVC Event unsupported %u", event.type);
-                continue;
+                break;
         }
-
-        if (ioctl(deviceFd, UVCIOC_SEND_RESPONSE, &uvcResponse) < 0) {
-            ALOGE("%s Unable to send response to uvc gadget driver %s", __FUNCTION__, strerror(errno));
-        }
+    }
+    if (errno != EAGAIN && errno != EINTR) {
+        ALOGE("%s Failed to dequeue V4L2 event : %s", __FUNCTION__, strerror(errno));
     }
 }
 

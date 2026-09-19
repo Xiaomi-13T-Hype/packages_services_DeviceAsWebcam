@@ -105,19 +105,27 @@ bool BufferManager::filledProducerBufferAvailableLocked(uint32_t* index) {
     return found;
 }
 
+void BufferManager::stop() {
+    std::lock_guard<std::mutex> l(mBufferLock);
+    mStopped = true;
+    mProducerBufferFilled.notify_all();
+}
+
 Buffer* BufferManager::getFilledBufferAndSwap(uint32_t timeoutMs) {
     // Consumer call
     // Wait for a producer buffer item state to be FILLED
     // and swap consumer and producer buffer
     std::unique_lock<std::mutex> l(mBufferLock);
     uint32_t index = 0;
-    while (!filledProducerBufferAvailableLocked(&index)) {
-        // Wait till the producer side has filled the buffer, with a configurable timeout
-        // to avoid deadlocking the UVC epoll listener thread.
+    while (!mStopped && !filledProducerBufferAvailableLocked(&index)) {
+        // Wait till the producer side has filled the buffer, with timeout to avoid deadlocking.
         if (mProducerBufferFilled.wait_for(l, std::chrono::milliseconds(timeoutMs)) ==
             std::cv_status::timeout) {
             return nullptr;
         }
+    }
+    if (mStopped || !filledProducerBufferAvailableLocked(&index)) {
+        return nullptr;
     }
     // Mark it free so that the producer can start filling it.
     mConsumerBufferItem.state = BufferState::FREE;
